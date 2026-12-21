@@ -2,14 +2,15 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::hash::Hash;
 
-const EPSILON: f32 = 0.000_01;
-
 pub trait NavDomain {
     type Node: Copy + Eq + Ord + Hash;
     type Profile: Copy + Eq + Ord + Hash;
 
+    /// Append reachable neighbors with nonnegative, finite traversal costs.
     fn neighbors(&self, node: Self::Node, profile: Self::Profile, out: &mut Vec<(Self::Node, f32)>);
 
+    /// A finite, nonnegative lower bound on remaining cost, zero at the goal.
+    /// Use zero everywhere when no domain-specific bound is available.
     fn heuristic(&self, from: Self::Node, goal: Self::Node, profile: Self::Profile) -> f32;
 
     fn version(&self) -> u64;
@@ -117,13 +118,21 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct QueueNode<N> {
     node: N,
     priority: f32,
+    // Distinct costs can round to the same priority after adding a heuristic.
+    cost: f32,
 }
 
-impl<N: Eq> Eq for QueueNode<N> {}
+impl<N: Ord> PartialEq for QueueNode<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<N: Ord> Eq for QueueNode<N> {}
 
 impl<N: Ord> Ord for QueueNode<N> {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -131,6 +140,7 @@ impl<N: Ord> Ord for QueueNode<N> {
             .priority
             .total_cmp(&self.priority)
             .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| other.cost.total_cmp(&self.cost))
     }
 }
 
@@ -145,6 +155,27 @@ struct PartialCandidate<N> {
     node: N,
     heuristic: f32,
     cost: f32,
+}
+
+// A fixed tolerance drops real improvements when callers change cost units.
+// Strict improvement also keeps zero-cost cycles out of the predecessor chain.
+fn relax<N: Ord>(
+    costs: &mut BTreeMap<N, f32>,
+    neighbor: N,
+    current: f32,
+    edge: f32,
+    limit: f32,
+) -> Option<f32> {
+    let next = current + edge;
+    if edge < 0.0 || !next.is_finite() || next > limit {
+        return None;
+    }
+    let best = costs.entry(neighbor).or_insert(f32::INFINITY);
+    if next >= *best {
+        return None;
+    }
+    *best = next;
+    Some(next)
 }
 
 pub fn astar<D>(domain: &D, request: PathRequest<D::Node, D::Profile>) -> PathResult<D::Node>
@@ -176,13 +207,11 @@ where
     open.push(QueueNode {
         node: request.start,
         priority: best_partial.heuristic,
+        cost: 0.0,
     });
 
     while let Some(current) = open.pop() {
-        let current_cost = costs.get(&current.node).copied().unwrap_or(f32::INFINITY);
-        let expected_priority =
-            current_cost + domain.heuristic(current.node, request.goal, request.profile);
-        if current.priority > expected_priority + EPSILON {
+        if costs.get(&current.node) != Some(&current.cost) {
             continue;
         }
         visited_nodes += 1;
@@ -192,7 +221,7 @@ where
                 &came_from,
                 request.start,
                 request.goal,
-                current_cost,
+                current.cost,
                 true,
                 visited_nodes,
             );
@@ -201,19 +230,19 @@ where
         neighbors.clear();
         domain.neighbors(current.node, request.profile, &mut neighbors);
         for &(neighbor, edge_cost) in &neighbors {
-            if !edge_cost.is_finite() || edge_cost < 0.0 {
-                continue;
-            }
-
-            let next_cost = current_cost + edge_cost;
-            if next_cost + EPSILON < costs.get(&neighbor).copied().unwrap_or(f32::INFINITY) {
-                costs.insert(neighbor, next_cost);
+            if let Some(next_cost) =
+                relax(&mut costs, neighbor, current.cost, edge_cost, f32::INFINITY)
+            {
                 came_from.insert(neighbor, current.node);
 
                 let heuristic = domain.heuristic(neighbor, request.goal, request.profile);
-                if heuristic + EPSILON < best_partial.heuristic
-                    || ((heuristic - best_partial.heuristic).abs() <= EPSILON
-                        && next_cost + EPSILON < best_partial.cost)
+                let closer = heuristic < best_partial.heuristic;
+                let cheaper = next_cost < best_partial.cost;
+                let wins_tie = next_cost == best_partial.cost
+                    && best_partial.node != request.start
+                    && neighbor > best_partial.node;
+                if request.allow_partial
+                    && (closer || (heuristic == best_partial.heuristic && (cheaper || wins_tie)))
                 {
                     best_partial = PartialCandidate {
                         node: neighbor,
@@ -224,6 +253,7 @@ where
 
                 open.push(QueueNode {
                     node: neighbor,
+                    cost: next_cost,
                     priority: next_cost + heuristic,
                 });
             }
@@ -278,11 +308,11 @@ where
     open.push(QueueNode {
         node: start,
         priority: 0.0,
+        cost: 0.0,
     });
 
     while let Some(current) = open.pop() {
-        let current_cost = costs.get(&current.node).copied().unwrap_or(f32::INFINITY);
-        if current.priority > current_cost + EPSILON {
+        if costs.get(&current.node) != Some(&current.cost) {
             continue;
         }
         visited_nodes += 1;
@@ -292,7 +322,7 @@ where
                 &came_from,
                 start,
                 current.node,
-                current_cost,
+                current.cost,
                 true,
                 visited_nodes,
             );
@@ -301,16 +331,13 @@ where
         neighbors.clear();
         domain.neighbors(current.node, profile, &mut neighbors);
         for &(neighbor, edge_cost) in &neighbors {
-            if !edge_cost.is_finite() || edge_cost < 0.0 {
-                continue;
-            }
-
-            let next_cost = current_cost + edge_cost;
-            if next_cost + EPSILON < costs.get(&neighbor).copied().unwrap_or(f32::INFINITY) {
-                costs.insert(neighbor, next_cost);
+            if let Some(next_cost) =
+                relax(&mut costs, neighbor, current.cost, edge_cost, f32::INFINITY)
+            {
                 came_from.insert(neighbor, current.node);
                 open.push(QueueNode {
                     node: neighbor,
+                    cost: next_cost,
                     priority: next_cost,
                 });
             }
@@ -322,6 +349,8 @@ where
     result
 }
 
+/// Minimum accumulated costs up to and including the budget. A negative
+/// or NaN budget admits no nodes, even the zero-cost starting node.
 pub fn reachable_nodes<D>(
     domain: &D,
     start: D::Node,
@@ -335,33 +364,28 @@ where
     let mut costs = BTreeMap::from([(start, 0.0_f32)]);
     let mut neighbors = Vec::new();
     let limit = max_cost.unwrap_or(f32::INFINITY);
+    if limit.is_nan() || limit < 0.0 {
+        return BTreeMap::new();
+    }
 
     open.push(QueueNode {
         node: start,
         priority: 0.0,
+        cost: 0.0,
     });
 
     while let Some(current) = open.pop() {
-        let current_cost = costs.get(&current.node).copied().unwrap_or(f32::INFINITY);
-        if current.priority > current_cost + EPSILON || current_cost > limit + EPSILON {
+        if costs.get(&current.node) != Some(&current.cost) {
             continue;
         }
 
         neighbors.clear();
         domain.neighbors(current.node, profile, &mut neighbors);
         for &(neighbor, edge_cost) in &neighbors {
-            if !edge_cost.is_finite() || edge_cost < 0.0 {
-                continue;
-            }
-
-            let next_cost = current_cost + edge_cost;
-            if next_cost > limit + EPSILON {
-                continue;
-            }
-            if next_cost + EPSILON < costs.get(&neighbor).copied().unwrap_or(f32::INFINITY) {
-                costs.insert(neighbor, next_cost);
+            if let Some(next_cost) = relax(&mut costs, neighbor, current.cost, edge_cost, limit) {
                 open.push(QueueNode {
                     node: neighbor,
+                    cost: next_cost,
                     priority: next_cost,
                 });
             }
